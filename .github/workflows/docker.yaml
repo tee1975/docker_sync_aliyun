@@ -1,4 +1,5 @@
 name: Docker
+
 on:
   workflow_dispatch:
   push:
@@ -11,6 +12,10 @@ env:
   ALIYUN_NAME_SPACE: "${{ secrets.ALIYUN_NAME_SPACE }}"
   ALIYUN_REGISTRY_USER: "${{ secrets.ALIYUN_REGISTRY_USER }}"
   ALIYUN_REGISTRY_PASSWORD: "${{ secrets.ALIYUN_REGISTRY_PASSWORD }}"
+
+concurrency:
+  group: docker-sync-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -25,10 +30,12 @@ jobs:
       - name: Maximize build space
         uses: easimon/maximize-build-space@master
         with:
-          root-reserve-mb: 2048
-          swap-size-mb: 128
+          root-reserve-mb: 1024
+          swap-size-mb: 64
           remove-dotnet: 'true'
           remove-haskell: 'true'
+          remove-android: 'true'
+          remove-codeql: 'true'
           build-mount-path: '/var/lib/docker/'
 
       - name: Restart docker
@@ -43,12 +50,13 @@ jobs:
         uses: actions/checkout@v5
 
       - name: Sync images to Aliyun ACR
+        shell: bash
+        timeout-minutes: 300
         run: |
-          set -euo pipefail
-          docker login -u $ALIYUN_REGISTRY_USER -p $ALIYUN_REGISTRY_PASSWORD $ALIYUN_REGISTRY
+          set -uo pipefail
+          printf '%s' "$ALIYUN_REGISTRY_PASSWORD" | docker login -u "$ALIYUN_REGISTRY_USER" --password-stdin "$ALIYUN_REGISTRY"
 
-          declare -A duplicate_images
-          declare -A temp_map
+          declare -A duplicate_images temp_map
           failed_images=()
 
           # ==========第一轮扫描：检测重名镜像==========
@@ -56,13 +64,12 @@ jobs:
             [[ -z "$line" ]] && continue
             [[ "$line" =~ ^[[:space:]]*# ]] && continue
 
-            image=$(echo "$line" | awk '{print $NF}')
-            image="${image%%@*}"
+            img=$(echo "$line" | awk '{print $NF}')
+            img="${img%%@*}"
+            nm=$(echo "$img" | awk -F'/' '{print $NF}')
+            nm="${nm%%:*}"
 
-            image_name_tag=$(echo "$image" | awk -F'/' '{print $NF}')
-            image_name=$(echo "$image_name_tag" | awk -F':' '{print $1}')
-
-            nf=$(echo "$image" | awk -F'/' '{
+            ns=$(echo "$img" | awk -F'/' '{
               if(NF==3) print $2;
               else if(NF==2) {
                 if($1=="docker.io") print "library";
@@ -70,18 +77,18 @@ jobs:
               }
               else print ""
             }')
-            nf="${nf}_"
+            ns="${ns}_"
 
-            if [[ -n "${temp_map[$image_name]:-}" ]]; then
-              if [[ "${temp_map[$image_name]}" != "$nf" ]]; then
-                duplicate_images[$image_name]="true"
+            if [[ -n "${temp_map[$nm]:-}" ]]; then
+              if [[ "${temp_map[$nm]}" != "$ns" ]]; then
+                duplicate_images[$nm]="true"
               fi
             else
-              temp_map[$image_name]="$nf"
+              temp_map[$nm]="$ns"
             fi
           done < images.txt
 
-          # ==========第二轮：执行pull‑tag‑push==========
+          # ==========第二轮：pull-tag-push（全链路容错 + 重试 + 清理）==========
           while IFS= read -r line || [[ -n "$line" ]]; do
             [[ -z "$line" ]] && continue
             [[ "$line" =~ ^[[:space:]]*# ]] && continue
@@ -90,11 +97,34 @@ jobs:
             echo "Process line: $line"
             echo "========================================"
 
-            if ! docker pull $line; then
+            # 拉取前空间检查
+            free_mb=$(df --output=avail -m /var/lib/docker 2>/dev/null | tail -1 | tr -d ' ')
+            if [[ "$free_mb" =~ ^[0-9]+$ && "$free_mb" -lt 1024 ]]; then
+              echo "⚠️ Low disk space (${free_mb}MB), running docker system prune"
+              docker system prune -af --volumes >/dev/null 2>&1 || true
+            fi
+
+            # pull 带重试
+            pull_ok=false
+            for i in 1 2 3; do
+              if docker pull $line; then
+                pull_ok=true
+                break
+              fi
+              echo "⚠️ pull retry $i for $line"
+              sleep $((i*5))
+            done
+            if [[ "$pull_ok" != true ]]; then
               echo "❌ PULL FAILED, skip image: $line"
               failed_images+=("$line")
               continue
             fi
+
+            # 保留原始引用（含 digest）用于 tag/rmi
+            src_ref=$(echo "$line" | awk '{print $NF}')
+            image="${src_ref%%@*}"
+            image_name_tag=$(echo "$image" | awk -F'/' '{print $NF}')
+            image_name=$(echo "$image_name_tag" | awk -F':' '{print $1}')
 
             platform=$(echo "$line" | awk -F'--platform[ =]' '{if(NF>1) print $2}' | awk '{print $1}')
             if [[ -z "$platform" ]]; then
@@ -102,11 +132,6 @@ jobs:
             else
               platform_prefix="${platform//\//_}_"
             fi
-
-            image=$(echo "$line" | awk '{print $NF}')
-            image="${image%%@*}"
-            image_name_tag=$(echo "$image" | awk -F'/' '{print $NF}')
-            image_name=$(echo "$image_name_tag" | awk -F':' '{print $1}')
 
             name_space=$(echo "$image" | awk -F'/' '{
               if(NF==3) print $2;
@@ -118,24 +143,39 @@ jobs:
             }')
 
             name_space_prefix=""
-            if [[ -n "${duplicate_images[$image_name]:-}" ]]; then
-              if [[ -n "${name_space}" ]]; then
-                name_space_prefix="${name_space}_"
-              fi
+            if [[ -n "${duplicate_images[$image_name]:-}" && -n "$name_space" ]]; then
+              name_space_prefix="${name_space}_"
             fi
 
-            image_name_tag="${image_name_tag%%@*}"
-            new_image="$ALIYUN_REGISTRY/$ALIYUN_NAME_SPACE/${platform_prefix}${name_space_prefix}${image_name_tag}"
+            new_image="$ALIYUN_REGISTRY/$ALIYUN_NAME_SPACE/${platform_prefix}${name_space_prefix}${image_name_tag%%@*}"
 
-            echo "tag: $image → $new_image"
-            docker tag "$image" "$new_image"
+            echo "tag: $src_ref → $new_image"
+            if ! docker tag "$src_ref" "$new_image"; then
+              echo "❌ TAG FAILED, skip image: $line"
+              failed_images+=("$line")
+              docker rmi "$src_ref" 2>/dev/null || true
+              continue
+            fi
 
             echo "push $new_image"
-            docker push "$new_image"
+            push_ok=false
+            for i in 1 2 3; do
+              if docker push "$new_image"; then
+                push_ok=true
+                break
+              fi
+              echo "⚠️ push retry $i for $new_image"
+              sleep $((i*5))
+            done
+            if [[ "$push_ok" != true ]]; then
+              echo "❌ PUSH FAILED, skip image: $line"
+              failed_images+=("$line")
+            fi
 
             echo "clean local images"
-            docker rmi "$image" || true
-            docker rmi "$new_image" || true
+            docker rmi "$src_ref" 2>/dev/null || true
+            docker rmi "$new_image" 2>/dev/null || true
+            docker image prune -f 2>/dev/null || true
 
             echo "disk after process:"
             df -hT
@@ -153,4 +193,3 @@ jobs:
             echo "======================================================"
             exit 1
           fi
-        shell: bash
