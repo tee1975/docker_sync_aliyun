@@ -2,8 +2,20 @@ name: Docker
 
 on:
   workflow_dispatch:
+    inputs:
+      strict:
+        description: '严格模式：只要有镜像失败就让整个任务变红（默认关闭）'
+        type: boolean
+        default: false
+      max_retry:
+        description: '单个镜像 pull/push 的最大重试次数'
+        type: string
+        default: '4'
   push:
     branches: [ main ]
+    paths:
+      - 'images.txt'
+      - '.github/workflows/docker.yaml'
   schedule:
     - cron: '0 18 * * 1,3,5'   # UTC 18点 = 北京时间次日02:00 每周一、三、五
 
@@ -13,14 +25,34 @@ env:
   ALIYUN_REGISTRY_USER: "${{ secrets.ALIYUN_REGISTRY_USER }}"
   ALIYUN_REGISTRY_PASSWORD: "${{ secrets.ALIYUN_REGISTRY_PASSWORD }}"
 
+  # ============ 容错相关参数（可直接改这里） ============
+  # 单个镜像 pull/push 的最大重试次数（workflow_dispatch 可覆盖）
+  MAX_RETRY: '4'
+  # 单次 pull / push 的超时时间，防止某个镜像卡死把整个 5 小时预算吃光
+  PULL_TIMEOUT: '30m'
+  PUSH_TIMEOUT: '30m'
+  # 低于此可用空间就触发 prune
+  MIN_FREE_MB: '2048'
+  # prune 后仍低于此值，直接跳过该镜像（不重试，避免写坏磁盘）
+  HARD_MIN_MB: '512'
+  # 全局时间预算（秒）：到达后不再处理剩余镜像，留时间打印汇总，避免被硬杀
+  TIME_BUDGET_SEC: '16200'   # 4小时30分
+  # 严格模式：true = 有失败就 exit 1（任务变红）；false = 只告警，任务保持绿色
+  STRICT_MODE: 'false'
+
 concurrency:
-  group: docker-sync-${{ github.ref }}
-  cancel-in-progress: true
+  # 注意：这里改成 false。长同步任务被新触发的 run 取消，是"跑到一半就没了"的常见原因
+  group: docker-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: read
 
 jobs:
   build:
     name: Pull‑Sync‑Aliyun
     runs-on: ubuntu-latest
+    timeout-minutes: 300
     steps:
       - name: Show initial disk
         run: |
@@ -50,146 +82,294 @@ jobs:
         uses: actions/checkout@v5
 
       - name: Sync images to Aliyun ACR
+        id: sync
         shell: bash
-        timeout-minutes: 300
+        timeout-minutes: 290
+        env:
+          MAX_RETRY: "${{ github.event.inputs.max_retry || '4' }}"
+          STRICT_MODE: "${{ github.event.inputs.strict || 'false' }}"
         run: |
-          set -uo pipefail
-          printf '%s' "$ALIYUN_REGISTRY_PASSWORD" | docker login -u "$ALIYUN_REGISTRY_USER" --password-stdin "$ALIYUN_REGISTRY"
+          # ============================================================
+          # 关键：GitHub 的 shell: bash 实际执行的是
+          #   bash --noprofile --norc -eo pipefail {0}
+          # 也就是说 set -e 是【默认开启】的。原脚本里的 `set -uo pipefail`
+          # 并没有关掉它，所以循环里任何一条未被 if / || 保护的语句
+          # 返回非 0，整个脚本会立刻中止（连汇总都打不出来）。
+          # 这里显式 set +e，把"失败即退出"关掉，改由脚本自己控制流程。
+          # ============================================================
+          set +e -uo pipefail
 
-          declare -A duplicate_images temp_map
-          failed_images=()
+          MAX_RETRY="${MAX_RETRY:-4}"
+          PULL_TIMEOUT="${PULL_TIMEOUT:-30m}"
+          PUSH_TIMEOUT="${PUSH_TIMEOUT:-30m}"
+          MIN_FREE_MB="${MIN_FREE_MB:-2048}"
+          HARD_MIN_MB="${HARD_MIN_MB:-512}"
+          TIME_BUDGET_SEC="${TIME_BUDGET_SEC:-16200}"
+          STRICT="${STRICT_MODE:-false}"
+          SUMMARY_FILE="${GITHUB_STEP_SUMMARY:-/dev/stdout}"
 
-          # ==========第一轮扫描：检测重名镜像==========
-          while IFS= read -r line || [[ -n "$line" ]]; do
-            [[ -z "$line" ]] && continue
-            [[ "$line" =~ ^[[:space:]]*# ]] && continue
+          ok_list=(); fail_list=(); skip_list=()
+          n_ok=0; n_fail=0; n_skip=0
+          LAST_ERROR=""
 
+          log()  { echo "[$(date '+%H:%M:%S')] $*"; }
+          hr()   { echo "------------------------------------------------------------"; }
+
+          # ---------- 工具函数 ----------
+          # docker 数据目录可用空间(MB)，任何异常都返回 0，绝不中断脚本
+          free_mb() {
+            local v=""
+            v=$(df --output=avail -m /var/lib/docker 2>/dev/null | tail -n 1 | tr -d ' ') || v=""
+            [[ "$v" =~ ^[0-9]+$ ]] || v=0
+            echo "$v"
+          }
+
+          # 命名空间提取：a/b/c -> b ; docker.io/b -> library ; b/c -> b
+          ns_of() {
+            awk -F'/' '{
+              if (NF==3) print $2;
+              else if (NF==2) { if ($1=="docker.io") print "library"; else print $1 }
+              else print ""
+            }' <<<"$1"
+          }
+
+          # 判定"永久性错误"：镜像不存在/无权限/引用非法，重试没有意义，直接跳过省时间
+          is_fatal() {
+            grep -qiE 'manifest unknown|no such manifest|name unknown|not found|does not exist|invalid reference format|unauthorized|authentication required|access to the resource is denied|pull access denied|repository does not exist|insufficient_scope' <<<"$1"
+          }
+
+          # run_retry <timeout> <描述> <命令...>
+          # 成功返回 0；重试耗尽或判定为永久性错误返回 1，并把最后错误放进 LAST_ERROR
+          run_retry() {
+            local tmo="$1" desc="$2"; shift 2
+            local attempt=1 rc=0 out="" delay=0
+
+            while (( attempt <= MAX_RETRY )); do
+              log "▶ $desc  [尝试 ${attempt}/${MAX_RETRY}, timeout=${tmo}]"
+              # -k 30s：超时后 30 秒仍不退出就强制 SIGKILL，防止僵死进程占住后续任务
+              out=$(timeout -k 30s "$tmo" "$@" 2>&1)
+              rc=$?
+
+              if (( rc == 0 )); then
+                printf '%s\n' "$out" | tail -n 3
+                LAST_ERROR=""
+                return 0
+              fi
+
+              if (( rc == 124 )); then
+                log "⚠️  ${desc} 超时(${tmo})"
+              else
+                log "⚠️  ${desc} 失败(exit=${rc})"
+              fi
+              printf '%s\n' "$out" | tail -n 8 | sed 's/^/      /'
+              LAST_ERROR=$(printf '%s' "$out" | tail -n 3 | tr '\n' ' ')
+
+              if is_fatal "$out"; then
+                log "⏭️  判定为永久性错误（镜像不存在/无权限），不再重试"
+                return 1
+              fi
+
+              (( attempt >= MAX_RETRY )) && break
+
+              delay=$(( attempt * 15 ))
+              log "⏳ ${delay}s 后重试..."
+              sleep "$delay"
+              attempt=$(( attempt + 1 ))
+            done
+
+            log "❌ ${desc} 已重试 ${MAX_RETRY} 次仍失败，跳过该镜像"
+            return 1
+          }
+
+          # ---------- 0. 前置检查 ----------
+          if [[ ! -f images.txt ]]; then
+            echo "::error::仓库根目录未找到 images.txt"
+            exit 1
+          fi
+
+          login_ok=false
+          for i in $(seq 1 3); do
+            if printf '%s' "$ALIYUN_REGISTRY_PASSWORD" | docker login -u "$ALIYUN_REGISTRY_USER" --password-stdin "$ALIYUN_REGISTRY"; then
+              login_ok=true; break
+            fi
+            log "⚠️  ACR 登录失败，10s 后重试 ($i/3)"
+            sleep 10
+          done
+          if [[ "$login_ok" != "true" ]]; then
+            echo "::error::阿里云 ACR 登录失败，终止本次同步"
+            exit 1
+          fi
+          log "✅ ACR 登录成功"
+
+          # ---------- 1. 读入镜像列表（去注释/空行/CRLF） ----------
+          mapfile -t IMAGE_LINES < <(tr -d '\r' < images.txt | grep -vE '^[[:space:]]*(#|$)')
+          total=${#IMAGE_LINES[@]}
+          log "📦 待同步镜像数: $total"
+          if (( total == 0 )); then
+            echo "::warning::images.txt 中没有有效镜像"
+            exit 0
+          fi
+
+          # ---------- 2. 重名检测（保持原逻辑） ----------
+          declare -A dup_map seen_map
+          for line in "${IMAGE_LINES[@]}"; do
             img=$(echo "$line" | awk '{print $NF}')
             img="${img%%@*}"
-            nm=$(echo "$img" | awk -F'/' '{print $NF}')
-            nm="${nm%%:*}"
-
-            ns=$(echo "$img" | awk -F'/' '{
-              if(NF==3) print $2;
-              else if(NF==2) {
-                if($1=="docker.io") print "library";
-                else print $1;
-              }
-              else print ""
-            }')
-            ns="${ns}_"
-
-            if [[ -n "${temp_map[$nm]:-}" ]]; then
-              if [[ "${temp_map[$nm]}" != "$ns" ]]; then
-                duplicate_images[$nm]="true"
-              fi
+            nm="${img##*/}"; nm="${nm%%:*}"
+            ns="$(ns_of "$img")_"
+            if [[ -n "${seen_map[$nm]:-}" ]]; then
+              if [[ "${seen_map[$nm]}" != "$ns" ]]; then dup_map[$nm]="true"; fi
             else
-              temp_map[$nm]="$ns"
+              seen_map[$nm]="$ns"
             fi
-          done < images.txt
+          done
+          log "🔍 检测到重名镜像: ${#dup_map[@]} 个"
 
-          # ==========第二轮：pull-tag-push（全链路容错 + 重试 + 清理）==========
-          while IFS= read -r line || [[ -n "$line" ]]; do
-            [[ -z "$line" ]] && continue
-            [[ "$line" =~ ^[[:space:]]*# ]] && continue
+          # ---------- 3. 主循环：pull → tag → push，任何失败都只跳过当前镜像 ----------
+          idx=0
+          for line in "${IMAGE_LINES[@]}"; do
+            idx=$(( idx + 1 ))
 
-            echo -e "\n========================================"
-            echo "Process line: $line"
-            echo "========================================"
-
-            # 拉取前空间检查
-            free_mb=$(df --output=avail -m /var/lib/docker 2>/dev/null | tail -1 | tr -d ' ')
-            if [[ "$free_mb" =~ ^[0-9]+$ && "$free_mb" -lt 1024 ]]; then
-              echo "⚠️ Low disk space (${free_mb}MB), running docker system prune"
-              docker system prune -af --volumes >/dev/null 2>&1 || true
+            # 时间预算保护：宁可体面收尾，也不要被 runner 硬杀
+            if (( SECONDS > TIME_BUDGET_SEC )); then
+              log "⏰ 已运行 $(( SECONDS / 60 )) 分钟，接近任务时限，剩余镜像本次不再处理"
+              for (( j = idx; j <= total; j++ )); do
+                skip_list+=("${IMAGE_LINES[$(( j - 1 ))]}  (原因: 时间预算耗尽)")
+                n_skip=$(( n_skip + 1 ))
+              done
+              break
             fi
 
-            # pull 带重试
-            pull_ok=false
-            for i in 1 2 3; do
-              if docker pull $line; then
-                pull_ok=true
-                break
-              fi
-              echo "⚠️ pull retry $i for $line"
-              sleep $((i*5))
-            done
-            if [[ "$pull_ok" != true ]]; then
-              echo "❌ PULL FAILED, skip image: $line"
-              failed_images+=("$line")
+            hr
+            log "[$idx/$total] $line   (已运行 $(( SECONDS / 60 )) 分钟)"
+
+            # 磁盘空间守卫
+            f=$(free_mb)
+            if (( f < MIN_FREE_MB )); then
+              log "🧹 可用空间 ${f}MB < ${MIN_FREE_MB}MB，清理中..."
+              docker system prune -af --volumes >/dev/null 2>&1
+              docker builder prune -af >/dev/null 2>&1
+              f=$(free_mb)
+              log "🧹 清理后可用空间: ${f}MB"
+            fi
+            if (( f < HARD_MIN_MB )); then
+              log "🛑 空间仍不足(${f}MB)，跳过该镜像"
+              skip_list+=("$line  (原因: 磁盘空间不足 ${f}MB)")
+              n_skip=$(( n_skip + 1 ))
+              echo "::warning::磁盘空间不足，跳过镜像: $line"
               continue
             fi
 
-            # 保留原始引用（含 digest）用于 tag/rmi
-            src_ref=$(echo "$line" | awk '{print $NF}')
-            image="${src_ref%%@*}"
-            image_name_tag=$(echo "$image" | awk -F'/' '{print $NF}')
-            image_name=$(echo "$image_name_tag" | awk -F':' '{print $1}')
-
-            platform=$(echo "$line" | awk -F'--platform[ =]' '{if(NF>1) print $2}' | awk '{print $1}')
-            if [[ -z "$platform" ]]; then
-              platform_prefix=""
-            else
-              platform_prefix="${platform//\//_}_"
+            # ---- pull ----
+            if ! run_retry "$PULL_TIMEOUT" "pull $line" docker pull $line; then
+              log "❌ PULL 失败，跳过并继续下一个镜像"
+              fail_list+=("$line  [pull失败] ${LAST_ERROR}")
+              n_fail=$(( n_fail + 1 ))
+              echo "::warning::PULL 失败，已跳过: $line"
+              docker image prune -f >/dev/null 2>&1
+              continue
             fi
 
-            name_space=$(echo "$image" | awk -F'/' '{
-              if(NF==3) print $2;
-              else if(NF==2) {
-                if($1=="docker.io") print "library";
-                else print $1;
-              }
-              else print ""
-            }')
+            # ---- 计算目标镜像名 ----
+            src_ref=$(echo "$line" | awk '{print $NF}')
+            image="${src_ref%%@*}"
+            image_name_tag="${image##*/}"
+            image_name="${image_name_tag%%:*}"
 
+            platform=$(echo "$line" | awk -F'--platform[ =]' '{if (NF>1) print $2}' | awk '{print $1}')
+            platform_prefix=""
+            [[ -n "$platform" ]] && platform_prefix="${platform//\//_}_"
+
+            name_space=$(ns_of "$image")
             name_space_prefix=""
-            if [[ -n "${duplicate_images[$image_name]:-}" && -n "$name_space" ]]; then
+            if [[ -n "${dup_map[$image_name]:-}" && -n "$name_space" ]]; then
               name_space_prefix="${name_space}_"
             fi
 
-            new_image="$ALIYUN_REGISTRY/$ALIYUN_NAME_SPACE/${platform_prefix}${name_space_prefix}${image_name_tag%%@*}"
+            new_image="$ALIYUN_REGISTRY/$ALIYUN_NAME_SPACE/${platform_prefix}${name_space_prefix}${image_name_tag}"
 
-            echo "tag: $src_ref → $new_image"
+            # ---- tag ----
+            log "🏷️  tag: $src_ref  →  $new_image"
             if ! docker tag "$src_ref" "$new_image"; then
-              echo "❌ TAG FAILED, skip image: $line"
-              failed_images+=("$line")
-              docker rmi "$src_ref" 2>/dev/null || true
+              log "❌ TAG 失败，跳过并继续下一个镜像"
+              fail_list+=("$line  [tag失败]")
+              n_fail=$(( n_fail + 1 ))
+              echo "::warning::TAG 失败，已跳过: $line"
+              docker rmi -f "$src_ref" >/dev/null 2>&1
               continue
             fi
 
-            echo "push $new_image"
-            push_ok=false
-            for i in 1 2 3; do
-              if docker push "$new_image"; then
-                push_ok=true
-                break
-              fi
-              echo "⚠️ push retry $i for $new_image"
-              sleep $((i*5))
-            done
-            if [[ "$push_ok" != true ]]; then
-              echo "❌ PUSH FAILED, skip image: $line"
-              failed_images+=("$line")
+            # ---- push ----
+            if run_retry "$PUSH_TIMEOUT" "push $new_image" docker push "$new_image"; then
+              log "✅ 同步成功"
+              ok_list+=("$line")
+              n_ok=$(( n_ok + 1 ))
+            else
+              log "❌ PUSH 失败，跳过并继续下一个镜像"
+              fail_list+=("$line  [push失败] ${LAST_ERROR}")
+              n_fail=$(( n_fail + 1 ))
+              echo "::warning::PUSH 失败，已跳过: $line"
             fi
 
-            echo "clean local images"
-            docker rmi "$src_ref" 2>/dev/null || true
-            docker rmi "$new_image" 2>/dev/null || true
-            docker image prune -f 2>/dev/null || true
+            # ---- 清理本地镜像 ----
+            docker rmi -f "$src_ref"   >/dev/null 2>&1
+            docker rmi -f "$new_image" >/dev/null 2>&1
+            log "💾 当前剩余空间: $(free_mb)MB"
+          done
 
-            echo "disk after process:"
-            df -hT
-          done < images.txt
-
-          # ==========输出失败汇总==========
-          echo -e "\n\n==================== SYNC SUMMARY ===================="
-          if [[ ${#failed_images[@]} -eq 0 ]]; then
-            echo "✅ All images sync completed successfully!"
-          else
-            echo "❌ Total failed count: ${#failed_images[@]}"
-            for img in "${failed_images[@]}"; do
-              echo "   - $img"
-            done
+          # ---------- 4. 汇总 ----------
+          print_summary() {
+            echo
+            echo "==================== SYNC SUMMARY ===================="
+            echo "✅ 成功: $n_ok    ❌ 失败: $n_fail    ⏭️  跳过: $n_skip    📦 总计: $total"
             echo "======================================================"
+            if (( n_ok > 0 )); then
+              echo "✅ 成功镜像:";  printf '   - %s\n' "${ok_list[@]}"
+            fi
+            if (( n_fail > 0 )); then
+              echo "❌ 失败镜像:";  printf '   - %s\n' "${fail_list[@]}"
+            fi
+            if (( n_skip > 0 )); then
+              echo "⏭️  跳过镜像:";  printf '   - %s\n' "${skip_list[@]}"
+            fi
+            echo "======================================================"
+          }
+          print_summary
+
+          # 写 GitHub Job Summary（任务绿色时也能在页面看到失败列表）
+          {
+            echo "## Docker 镜像同步结果"
+            echo ""
+            echo "| 指标 | 数量 |"
+            echo "| --- | --- |"
+            echo "| ✅ 成功 | $n_ok |"
+            echo "| ❌ 失败 | $n_fail |"
+            echo "| ⏭️ 跳过 | $n_skip |"
+            echo "| 📦 总计 | $total |"
+            if (( n_fail > 0 )); then
+              echo ""
+              echo "### ❌ 失败列表（已跳过，不影响其余镜像）"
+              for x in "${fail_list[@]}"; do echo "- \`$x\`"; done
+            fi
+            if (( n_skip > 0 )); then
+              echo ""
+              echo "### ⏭️ 跳过列表"
+              for x in "${skip_list[@]}"; do echo "- \`$x\`"; done
+            fi
+          } >> "$SUMMARY_FILE"
+
+          # ---------- 5. 退出码 ----------
+          if (( n_fail == 0 && n_skip == 0 )); then
+            echo "🎉 全部镜像同步完成"
+            exit 0
+          fi
+          if [[ "$STRICT" == "true" ]]; then
+            echo "::error::存在未同步的镜像（严格模式已开启），任务标记为失败"
             exit 1
           fi
+          echo "::warning::有 ${n_fail} 个失败 / ${n_skip} 个跳过，已全部跳过并跑完其余镜像；任务按成功处理"
+          exit 0
+
+      - name: Docker logout
+        if: always()
+        run: docker logout "$ALIYUN_REGISTRY" 2>/dev/null || true
