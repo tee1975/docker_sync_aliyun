@@ -31,11 +31,10 @@ env:
   PUSH_TIMEOUT: '30m'
 
   # 任意关键路径低于此值就触发 prune
-  # 注意：这里是多路径最小可用空间，不是只看 /var/lib/docker
-  MIN_FREE_MB: '10240'
+  MIN_FREE_MB: '4096'
 
   # prune 后仍低于此值，直接跳过该镜像
-  HARD_MIN_MB: '5120'
+  HARD_MIN_MB: '1024'
 
   # 全局时间预算（秒）：4小时30分
   TIME_BUDGET_SEC: '16200'
@@ -85,9 +84,13 @@ jobs:
           echo "=== After maximize & restart docker ==="
           df -hT || true
           echo "=== Key paths ==="
-          for p in /var/lib/docker /home/runner/actions-runner/_diag /home/runner/work /tmp /; do
-            echo "--- $p ---"
-            df -hT "$p" 2>/dev/null || true
+          for p in / /tmp /home/runner/work /var/lib/docker /home/runner/actions-runner/_diag /home/runner/actions-runner/extracted/_diag; do
+            if [[ -e "$p" ]]; then
+              echo "--- $p ---"
+              df -hT "$p" 2>/dev/null || true
+            else
+              echo "--- $p NOT_EXIST ---"
+            fi
           done
           echo "=== Docker usage ==="
           docker system df || true
@@ -110,8 +113,8 @@ jobs:
           MAX_RETRY="${MAX_RETRY:-4}"
           PULL_TIMEOUT="${PULL_TIMEOUT:-30m}"
           PUSH_TIMEOUT="${PUSH_TIMEOUT:-30m}"
-          MIN_FREE_MB="${MIN_FREE_MB:-10240}"
-          HARD_MIN_MB="${HARD_MIN_MB:-5120}"
+          MIN_FREE_MB="${MIN_FREE_MB:-4096}"
+          HARD_MIN_MB="${HARD_MIN_MB:-1024}"
           TIME_BUDGET_SEC="${TIME_BUDGET_SEC:-16200}"
           STRICT="${STRICT_MODE:-false}"
           SUMMARY_FILE="${GITHUB_STEP_SUMMARY:-/dev/stdout}"
@@ -130,24 +133,36 @@ jobs:
           # ---------- 磁盘工具函数 ----------
 
           # 检查多个关键路径中的最小可用空间(MB)
-          # 任何一个路径异常都按 0 处理，避免误判为空间充足
+          # 关键修复：路径不存在或解析失败时跳过，绝不误判为0MB
           free_mb() {
             local paths=(
+              "/"
+              "/tmp"
+              "/home/runner/work"
               "/var/lib/docker"
               "/home/runner/actions-runner/_diag"
-              "/home/runner/work"
-              "/tmp"
-              "/"
+              "/home/runner/actions-runner/extracted/_diag"
             )
             local min=999999999
             local v=""
+            local p=""
 
             for p in "${paths[@]}"; do
-              v=$(df --output=avail -m "$p" 2>/dev/null | tail -n 1 | tr -d ' ') || v=""
-              [[ "$v" =~ ^[0-9]+$ ]] || v=0
-              (( v < min )) && min=$v
+              # 路径不存在就跳过，不要当成0
+              [[ -e "$p" ]] || continue
+
+              # 使用 POSIX 输出格式，避免 --output 在部分环境异常
+              v=$(df -Pm "$p" 2>/dev/null | awk 'NR==2 {gsub(/[^0-9]/,"",$4); print $4}') || v=""
+
+              # 解析失败也跳过，不要当成0
+              [[ "$v" =~ ^[0-9]+$ ]] || continue
+
+              if (( v < min )); then
+                min=$v
+              fi
             done
 
+            # 如果全部路径都没解析成功，返回极大值，避免误杀
             echo "$min"
           }
 
@@ -158,10 +173,16 @@ jobs:
             df -hT || true
             echo "--- inode ---"
             df -i || true
+            echo "--- free_mb() result ---"
+            echo "min_free_mb=$(free_mb)"
             echo "--- key paths ---"
-            for p in /var/lib/docker /home/runner/actions-runner/_diag /home/runner/work /tmp /; do
-              echo "[$p]"
-              df -hT "$p" 2>/dev/null || true
+            for p in / /tmp /home/runner/work /var/lib/docker /home/runner/actions-runner/_diag /home/runner/actions-runner/extracted/_diag; do
+              if [[ -e "$p" ]]; then
+                echo "[$p]"
+                df -hT "$p" 2>/dev/null || true
+              else
+                echo "[$p] NOT_EXIST"
+              fi
             done
             echo "--- docker system df ---"
             docker system df || true
