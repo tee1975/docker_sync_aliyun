@@ -10,14 +10,13 @@ on:
       max_retry:
         description: '单个镜像 pull/push 的最大重试次数'
         type: string
-        default: '4'
+        default: '3'
   push:
     branches: [ main ]
     paths:
       - 'images.txt'
-      - '.github/workflows/docker.yaml'
   schedule:
-    - cron: '0 18 * * 1,3,5'   # UTC 18点 = 北京时间次日02:00 每周一、三、五
+    - cron: '0 0 * * 1'   # UTC 周一0点 = 北京时间周一08:00
 
 env:
   ALIYUN_REGISTRY: "${{ secrets.ALIYUN_REGISTRY }}"
@@ -26,9 +25,9 @@ env:
   ALIYUN_REGISTRY_PASSWORD: "${{ secrets.ALIYUN_REGISTRY_PASSWORD }}"
 
   # ============ 容错相关参数 ============
-  MAX_RETRY: '4'
-  PULL_TIMEOUT: '30m'
-  PUSH_TIMEOUT: '30m'
+  MAX_RETRY: '3'
+  PULL_TIMEOUT: '20m'
+  PUSH_TIMEOUT: '20m'
 
   # 任意关键路径低于此值就触发 prune
   MIN_FREE_MB: '4096'
@@ -36,10 +35,9 @@ env:
   # prune 后仍低于此值，直接跳过该镜像
   HARD_MIN_MB: '1024'
 
-  # 全局时间预算（秒）：4小时30分
-  TIME_BUDGET_SEC: '16200'
+  # 软时间预算（秒）：100分钟，留20分钟给收尾，避免被120分钟硬杀
+  TIME_BUDGET_SEC: '6000'
 
-  # strict 模式可通过 workflow_dispatch 覆盖
   STRICT_MODE: 'false'
 
 concurrency:
@@ -53,7 +51,7 @@ jobs:
   build:
     name: Pull‑Sync‑Aliyun
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    timeout-minutes: 120
 
     steps:
       - name: Show initial disk
@@ -101,21 +99,19 @@ jobs:
       - name: Sync images to Aliyun ACR
         id: sync
         shell: bash
-        timeout-minutes: 290
+        timeout-minutes: 115
         env:
-          MAX_RETRY: "${{ github.event.inputs.max_retry || '4' }}"
+          MAX_RETRY: "${{ github.event.inputs.max_retry || '3' }}"
           STRICT_MODE: "${{ github.event.inputs.strict || 'false' }}"
         run: |
-          # GitHub Actions 的 shell: bash 会默认启用 -e。
-          # 这里关闭 -e，由脚本自己控制失败流程。
           set +e -uo pipefail
 
-          MAX_RETRY="${MAX_RETRY:-4}"
-          PULL_TIMEOUT="${PULL_TIMEOUT:-30m}"
-          PUSH_TIMEOUT="${PUSH_TIMEOUT:-30m}"
+          MAX_RETRY="${MAX_RETRY:-3}"
+          PULL_TIMEOUT="${PULL_TIMEOUT:-20m}"
+          PUSH_TIMEOUT="${PUSH_TIMEOUT:-20m}"
           MIN_FREE_MB="${MIN_FREE_MB:-4096}"
           HARD_MIN_MB="${HARD_MIN_MB:-1024}"
-          TIME_BUDGET_SEC="${TIME_BUDGET_SEC:-16200}"
+          TIME_BUDGET_SEC="${TIME_BUDGET_SEC:-6000}"
           STRICT="${STRICT_MODE:-false}"
           SUMMARY_FILE="${GITHUB_STEP_SUMMARY:-/dev/stdout}"
 
@@ -130,10 +126,8 @@ jobs:
           log()  { echo "[$(date '+%H:%M:%S')] $*"; }
           hr()   { echo "------------------------------------------------------------"; }
 
-          # ---------- 磁盘工具函数 ----------
-
           # 检查多个关键路径中的最小可用空间(MB)
-          # 关键修复：路径不存在或解析失败时跳过，绝不误判为0MB
+          # 路径不存在或解析失败时跳过，绝不误判为0MB
           free_mb() {
             local paths=(
               "/"
@@ -148,25 +142,15 @@ jobs:
             local p=""
 
             for p in "${paths[@]}"; do
-              # 路径不存在就跳过，不要当成0
               [[ -e "$p" ]] || continue
-
-              # 使用 POSIX 输出格式，避免 --output 在部分环境异常
               v=$(df -Pm "$p" 2>/dev/null | awk 'NR==2 {gsub(/[^0-9]/,"",$4); print $4}') || v=""
-
-              # 解析失败也跳过，不要当成0
               [[ "$v" =~ ^[0-9]+$ ]] || continue
-
-              if (( v < min )); then
-                min=$v
-              fi
+              (( v < min )) && min=$v
             done
 
-            # 如果全部路径都没解析成功，返回极大值，避免误杀
             echo "$min"
           }
 
-          # 打印详细磁盘状态，方便定位到底是哪边满
           show_disk() {
             echo
             echo "=== DISK SNAPSHOT ==="
@@ -189,7 +173,6 @@ jobs:
             echo
           }
 
-          # Docker 清理：保留日志输出，便于确认是否真的释放空间
           prune_docker() {
             log "🧹 开始清理 Docker..."
             echo "=== BEFORE PRUNE ==="
@@ -203,7 +186,6 @@ jobs:
             show_disk
           }
 
-          # 每个镜像结束后的轻量清理
           cleanup_after_image() {
             docker rmi -f "$1"   >/dev/null 2>&1 || true
             docker rmi -f "$2"   >/dev/null 2>&1 || true
@@ -211,7 +193,6 @@ jobs:
             docker builder prune -af >/dev/null 2>&1 || true
           }
 
-          # 命名空间提取：a/b/c -> b ; docker.io/b -> library ; b/c -> b
           ns_of() {
             awk -F'/' '{
               if (NF==3) print $2;
@@ -220,12 +201,10 @@ jobs:
             }' <<<"$1"
           }
 
-          # 判定"永久性错误"：镜像不存在/无权限/引用非法，重试没有意义
           is_fatal() {
             grep -qiE 'manifest unknown|no such manifest|name unknown|not found|does not exist|invalid reference format|unauthorized|authentication required|access to the resource is denied|pull access denied|repository does not exist|insufficient_scope' <<<"$1"
           }
 
-          # run_retry <timeout> <描述> <命令...>
           run_retry() {
             local tmo="$1" desc="$2"; shift 2
             local attempt=1 rc=0 out="" delay=0
@@ -258,7 +237,7 @@ jobs:
 
               (( attempt >= MAX_RETRY )) && break
 
-              delay=$(( attempt * 15 ))
+              delay=$(( attempt * 10 ))
               log "⏳ ${delay}s 后重试..."
               sleep "$delay"
               attempt=$(( attempt + 1 ))
@@ -268,7 +247,6 @@ jobs:
             return 1
           }
 
-          # ---------- 0. 前置检查 ----------
           if [[ ! -f images.txt ]]; then
             echo "::error::仓库根目录未找到 images.txt"
             exit 1
@@ -294,7 +272,6 @@ jobs:
 
           log "✅ ACR 登录成功"
 
-          # ---------- 1. 读入镜像列表 ----------
           mapfile -t IMAGE_LINES < <(tr -d '\r' < images.txt | grep -vE '^[[:space:]]*(#|$)')
           total=${#IMAGE_LINES[@]}
 
@@ -305,7 +282,6 @@ jobs:
             exit 0
           fi
 
-          # ---------- 2. 重名检测 ----------
           declare -A dup_map seen_map
 
           for line in "${IMAGE_LINES[@]}"; do
@@ -326,28 +302,23 @@ jobs:
 
           log "🔍 检测到重名镜像: ${#dup_map[@]} 个"
 
-          # ---------- 3. 主循环 ----------
           idx=0
 
           for line in "${IMAGE_LINES[@]}"; do
             idx=$(( idx + 1 ))
 
-            # 时间预算保护
             if (( SECONDS > TIME_BUDGET_SEC )); then
-              log "⏰ 已运行 $(( SECONDS / 60 )) 分钟，接近任务时限，剩余镜像本次不再处理"
-
+              log "⏰ 已运行 $(( SECONDS / 60 )) 分钟，接近本次预算，剩余镜像本次不再处理"
               for (( j = idx; j <= total; j++ )); do
                 skip_list+=("${IMAGE_LINES[$(( j - 1 ))]}  (原因: 时间预算耗尽)")
                 n_skip=$(( n_skip + 1 ))
               done
-
               break
             fi
 
             hr
             log "[$idx/$total] $line   (已运行 $(( SECONDS / 60 )) 分钟)"
 
-            # ---------- 磁盘空间守卫 ----------
             f=$(free_mb)
             log "💽 当前最小可用空间: ${f}MB"
 
@@ -360,29 +331,22 @@ jobs:
 
             if (( f < HARD_MIN_MB )); then
               log "🛑 空间仍不足(${f}MB)，跳过该镜像"
-
               skip_list+=("$line  (原因: 磁盘空间不足 ${f}MB)")
               n_skip=$(( n_skip + 1 ))
-
               echo "::warning::磁盘空间不足，跳过镜像: $line"
               show_disk
               continue
             fi
 
-            # ---------- pull ----------
             if ! run_retry "$PULL_TIMEOUT" "pull $line" docker pull $line; then
               log "❌ PULL 失败，跳过并继续下一个镜像"
-
               fail_list+=("$line  [pull失败] ${LAST_ERROR}")
               n_fail=$(( n_fail + 1 ))
-
               echo "::warning::PULL 失败，已跳过: $line"
-
               docker image prune -f >/dev/null 2>&1 || true
               continue
             fi
 
-            # ---------- 计算目标镜像名 ----------
             src_ref=$(echo "$line" | awk '{print $NF}')
             image="${src_ref%%@*}"
             image_name_tag="${image##*/}"
@@ -401,44 +365,34 @@ jobs:
 
             new_image="$ALIYUN_REGISTRY/$ALIYUN_NAME_SPACE/${platform_prefix}${name_space_prefix}${image_name_tag}"
 
-            # ---------- tag ----------
             log "🏷️  tag: $src_ref  →  $new_image"
 
             if ! docker tag "$src_ref" "$new_image"; then
               log "❌ TAG 失败，跳过并继续下一个镜像"
-
               fail_list+=("$line  [tag失败]")
               n_fail=$(( n_fail + 1 ))
-
               echo "::warning::TAG 失败，已跳过: $line"
-
               docker rmi -f "$src_ref" >/dev/null 2>&1 || true
               continue
             fi
 
-            # ---------- push ----------
             if run_retry "$PUSH_TIMEOUT" "push $new_image" docker push "$new_image"; then
               log "✅ 同步成功"
-
               ok_list+=("$line")
               n_ok=$(( n_ok + 1 ))
             else
               log "❌ PUSH 失败，跳过并继续下一个镜像"
-
               fail_list+=("$line  [push失败] ${LAST_ERROR}")
               n_fail=$(( n_fail + 1 ))
-
               echo "::warning::PUSH 失败，已跳过: $line"
             fi
 
-            # ---------- 清理本地镜像 ----------
             cleanup_after_image "$src_ref" "$new_image"
 
             log "💾 当前最小可用空间: $(free_mb)MB"
             docker system df || true
           done
 
-          # ---------- 4. 汇总 ----------
           print_summary() {
             echo
             echo "==================== SYNC SUMMARY ===================="
@@ -465,7 +419,6 @@ jobs:
 
           print_summary
 
-          # ---------- Job Summary ----------
           {
             echo "## Docker 镜像同步结果"
             echo ""
@@ -493,7 +446,6 @@ jobs:
             fi
           } >> "$SUMMARY_FILE"
 
-          # ---------- 5. 退出码 ----------
           if (( n_fail == 0 && n_skip == 0 )); then
             echo "🎉 全部镜像同步完成"
             exit 0
