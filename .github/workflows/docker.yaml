@@ -91,34 +91,37 @@ jobs:
             grep -qiE 'manifest unknown|no such manifest|name unknown|not found|does not exist|invalid reference format|unauthorized|authentication required|access to the resource is denied|pull access denied|repository does not exist|insufficient_scope|denied' <<<"$1"
           }
 
-          # 解析 images.txt 的一行：
-          # 支持可选 --platform=xxx / --platform xxx，最后一个非选项字段是镜像引用
+          # 纯 bash 解析一行：支持 --platform=xxx / --platform xxx，最后一个非选项参数作为镜像引用
+          # 通过全局变量 PARSE_PLATFORM / PARSE_SRC 返回，避免子进程与 IFS 拆字段陷阱
           parse_line() {
-            local line="$1"
-            local platform="" src=""
             local -a words=()
-            read -r -a words <<<"$line"
-
+            local w=""
             local i=0
-            while (( i < ${#words[@]} )); do
-              case "${words[$i]}" in
+            local prev=""
+            PARSE_PLATFORM=""
+            PARSE_SRC=""
+
+            read -r -a words <<<"$1"
+
+            for w in "${words[@]}"; do
+              if [[ "$prev" == "--platform" ]]; then
+                PARSE_PLATFORM="$w"
+              fi
+              case "$w" in
                 --platform=*)
-                  platform="${words[$i]#--platform=}"
+                  PARSE_PLATFORM="${w#--platform=}"
                   ;;
                 --platform)
-                  (( i + 1 < ${#words[@]} )) && platform="${words[$((i+1))]}"
-                  (( i++ ))
-                  ;;
+                  : ;;
                 --*)
-                  ;;
+                  : ;;
                 *)
-                  src="${words[$i]}"
+                  PARSE_SRC="$w"
                   ;;
               esac
+              prev="$w"
               (( i++ ))
             done
-
-            printf '%s\t%s\n' "$platform" "$src"
           }
 
           run_retry() {
@@ -179,8 +182,8 @@ jobs:
           # 检测重名镜像（与原逻辑一致）
           declare -A dup_map seen_map
           for line in "${IMAGE_LINES[@]}"; do
-            IFS=$'\t' read -r _ img < <(parse_line "$line")
-            img="${img%%@*}"
+            parse_line "$line"
+            img="${PARSE_SRC%%@*}"
             nm="${img##*/}"
             nm="${nm%%:*}"
             ns="$(ns_of "$img")_"
@@ -210,7 +213,10 @@ jobs:
             hr
             log "[$idx/$total] $line   (已运行 $(( SECONDS / 60 )) 分钟)"
 
-            IFS=$'\t' read -r platform src_ref < <(parse_line "$line")
+            parse_line "$line"
+            platform="$PARSE_PLATFORM"
+            src_ref="$PARSE_SRC"
+
             if [[ -z "$src_ref" ]]; then
               log "⚠️  无法解析镜像引用，跳过"
               skip_list+=("$line  (原因: 无法解析)")
@@ -231,10 +237,8 @@ jobs:
             dst_ref="$ALIYUN_REGISTRY/$ALIYUN_NAME_SPACE/${platform_prefix}${name_space_prefix}${image_name_tag}"
             log "🏷️  $src_ref  →  $dst_ref"
 
-            # 构造 skopeo 参数
             skopeo_args=(copy)
             if [[ -n "$platform" ]]; then
-              # 指定单平台：只同步该平台镜像；未指定则同步整个 manifest list（多架构）
               skopeo_args+=(--override-arch "${platform#*/}" --override-os "${platform%%/*}")
             else
               skopeo_args+=(--multi-arch all)
@@ -280,15 +284,21 @@ jobs:
             echo "| ❌ 失败 | $n_fail |"
             echo "| ⏭️ 跳过 | $n_skip |"
             echo "| 📦 总计 | $total |"
+
             if (( n_fail > 0 )); then
               echo ""
               echo "### ❌ 失败列表（已跳过，不影响其余镜像）"
-              for x in "${fail_list[@]}"; do echo "- \`$x\`"; done
+              for x in "${fail_list[@]}"; do
+                echo "- \`$x\`"
+              done
             fi
+
             if (( n_skip > 0 )); then
               echo ""
               echo "### ⏭️ 跳过列表"
-              for x in "${skip_list[@]}"; do echo "- \`$x\`"; done
+              for x in "${skip_list[@]}"; do
+                echo "- \`$x\`"
+              done
             fi
           } >> "$SUMMARY_FILE"
 
@@ -296,9 +306,11 @@ jobs:
             echo "🎉 全部镜像同步完成"
             exit 0
           fi
+
           if [[ "$STRICT" == "true" ]]; then
             echo "::error::存在未同步的镜像（严格模式已开启），任务标记为失败"
             exit 1
           fi
+
           echo "::warning::有 ${n_fail} 个失败 / ${n_skip} 个跳过，已全部跳过并跑完其余镜像；任务按成功处理"
           exit 0
