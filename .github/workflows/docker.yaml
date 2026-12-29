@@ -8,9 +8,9 @@ on:
         type: boolean
         default: false
       max_retry:
-        description: '单个镜像同步的最大重试次数'
+        description: '单个镜像临时性网络错误的最大重试次数'
         type: string
-        default: '3'
+        default: '2'
   push:
     branches: [ main ]
     paths:
@@ -24,10 +24,11 @@ env:
   ALIYUN_REGISTRY_USER: "${{ secrets.ALIYUN_REGISTRY_USER }}"
   ALIYUN_REGISTRY_PASSWORD: "${{ secrets.ALIYUN_REGISTRY_PASSWORD }}"
 
-  MAX_RETRY: '3'
-  SYNC_TIMEOUT: '20m'
-  TIME_BUDGET_SEC: '6000'
+  MAX_RETRY: '2'
+  SYNC_TIMEOUT: '8m'
+  TIME_BUDGET_SEC: '5400'
   STRICT_MODE: 'false'
+  PARALLEL: '4'
 
 concurrency:
   group: docker-sync
@@ -57,24 +58,18 @@ jobs:
         shell: bash
         timeout-minutes: 115
         env:
-          MAX_RETRY: "${{ github.event.inputs.max_retry || '3' }}"
+          MAX_RETRY: "${{ github.event.inputs.max_retry || '2' }}"
           STRICT_MODE: "${{ github.event.inputs.strict || 'false' }}"
         run: |
           set +e -uo pipefail
 
-          MAX_RETRY="${MAX_RETRY:-3}"
-          SYNC_TIMEOUT="${SYNC_TIMEOUT:-20m}"
-          TIME_BUDGET_SEC="${TIME_BUDGET_SEC:-6000}"
+          MAX_RETRY="${MAX_RETRY:-2}"
+          SYNC_TIMEOUT="${SYNC_TIMEOUT:-8m}"
+          TIME_BUDGET_SEC="${TIME_BUDGET_SEC:-5400}"
           STRICT="${STRICT_MODE:-false}"
+          PARALLEL="${PARALLEL:-4}"
           SUMMARY_FILE="${GITHUB_STEP_SUMMARY:-/dev/stdout}"
-
-          ok_list=()
-          fail_list=()
-          skip_list=()
-          n_ok=0
-          n_fail=0
-          n_skip=0
-          LAST_ERROR=""
+          WORKDIR="$(mktemp -d /tmp/skopeo-sync.XXXXXX)"
 
           log()  { echo "[$(date '+%H:%M:%S')] $*"; }
           hr()   { echo "------------------------------------------------------------"; }
@@ -87,82 +82,144 @@ jobs:
             }' <<<"$1"
           }
 
+          # 从 skopeo 输出中提取最能说明问题的错误行
+          extract_reason() {
+            local out="$1"
+            local rc="$2"
+            local reason=""
+
+            if (( rc == 124 )); then
+              echo "执行超时(${SYNC_TIMEOUT})，将在下次定时重试"
+              return
+            fi
+
+            reason=$(printf '%s\n' "$out" \
+              | grep -iE 'error|denied|unauthorized|not found|manifest unknown|no such manifest|does not exist|invalid reference|timeout|timed out|connection reset|connection refused|i/o timeout|tls|handshake|too many requests|429|500|502|503|504|rate limit|insufficient_scope|EOF|unexpected' \
+              | grep -viE 'getting manifest|copying| Writing blob|Getting image source|Using blobs' \
+              | tail -n 1 \
+              | sed -E 's/^[[:space:]]*//; s/[[:space:]]+$//; s/^FATA\[[0-9:]+\][[:space:]]*//; s/^ERRO\[[0-9:]+\][[:space:]]*//' \
+              | cut -c1-240)
+
+            if [[ -z "$reason" ]]; then
+              reason=$(printf '%s\n' "$out" | tail -n 1 | cut -c1-240)
+            fi
+            [[ -z "$reason" ]] && reason="未知错误(exit=${rc})"
+            echo "$reason"
+          }
+
           is_fatal() {
             grep -qiE 'manifest unknown|no such manifest|name unknown|not found|does not exist|invalid reference format|unauthorized|authentication required|access to the resource is denied|pull access denied|repository does not exist|insufficient_scope|denied' <<<"$1"
           }
 
-          # 纯 bash 解析一行：支持 --platform=xxx / --platform xxx，最后一个非选项参数作为镜像引用
-          # 通过全局变量 PARSE_PLATFORM / PARSE_SRC 返回，避免子进程与 IFS 拆字段陷阱
+          is_transient() {
+            grep -qiE 'timeout|timed out|connection reset|connection refused|i/o timeout|tls handshake|too many requests|429|500|502|503|504|rate limit|EOF|unexpected|temporary' <<<"$1"
+          }
+
+          # 解析一行：支持可选 --platform=xxx / --platform xxx
           parse_line() {
             local -a words=()
-            local w=""
-            local i=0
-            local prev=""
+            local w="" prev=""
             PARSE_PLATFORM=""
             PARSE_SRC=""
-
             read -r -a words <<<"$1"
-
             for w in "${words[@]}"; do
-              if [[ "$prev" == "--platform" ]]; then
-                PARSE_PLATFORM="$w"
-              fi
+              [[ "$prev" == "--platform" ]] && PARSE_PLATFORM="$w"
               case "$w" in
-                --platform=*)
-                  PARSE_PLATFORM="${w#--platform=}"
-                  ;;
-                --platform)
-                  : ;;
-                --*)
-                  : ;;
-                *)
-                  PARSE_SRC="$w"
-                  ;;
+                --platform=*) PARSE_PLATFORM="${w#--platform=}" ;;
+                --platform|--*) : ;;
+                *) PARSE_SRC="$w" ;;
               esac
               prev="$w"
-              (( i++ ))
             done
           }
 
-          run_retry() {
-            local tmo="$1" desc="$2"; shift 2
-            local attempt=1 rc=0 out="" delay=0
+          # 单个镜像同步：写入结果文件，主进程统一汇总
+          sync_one() {
+            local idx="$1" line="$2"
+            local tag_file="$WORKDIR/task_${idx}.txt"
+            local attempt=1 rc=0 out="" delay=0 reason="" tmo="$SYNC_TIMEOUT"
 
-            while (( attempt <= MAX_RETRY )); do
-              log "▶ $desc  [尝试 ${attempt}/${MAX_RETRY}, timeout=${tmo}]"
+            parse_line "$line"
+            local platform="$PARSE_PLATFORM"
+            local src_ref="$PARSE_SRC"
 
-              out=$(timeout -k 30s "$tmo" "$@" 2>&1)
-              rc=$?
+            {
+              echo "IDX=$idx"
+              echo "LINE=$line"
+              echo "SRC=$src_ref"
 
-              if (( rc == 0 )); then
-                printf '%s\n' "$out" | tail -n 3
-                LAST_ERROR=""
+              if [[ -z "$src_ref" ]]; then
+                echo "STATUS=skip"
+                echo "REASON=无法解析镜像引用"
                 return 0
               fi
 
-              if (( rc == 124 )); then
-                log "⚠️  ${desc} 超时(${tmo})"
+              local image="${src_ref%%@*}"
+              local image_name_tag="${image##*/}"
+              local image_name="${image_name_tag%%:*}"
+              local name_space
+              name_space=$(ns_of "$image")
+              local name_space_prefix=""
+              [[ -n "${dup_map[$image_name]:-}" && -n "$name_space" ]] && name_space_prefix="${name_space}_"
+              local platform_prefix=""
+              [[ -n "$platform" ]] && platform_prefix="${platform//\//_}_"
+
+              local dst_ref="$ALIYUN_REGISTRY/$ALIYUN_NAME_SPACE/${platform_prefix}${name_space_prefix}${image_name_tag}"
+              echo "DST=$dst_ref"
+
+              local skopeo_args=(copy)
+              if [[ -n "$platform" ]]; then
+                skopeo_args+=(--override-arch "${platform#*/}" --override-os "${platform%%/*}")
               else
-                log "⚠️  ${desc} 失败(exit=${rc})"
+                skopeo_args+=(--multi-arch all)
               fi
+              skopeo_args+=(
+                --src-tls-verify=true
+                --dest-tls-verify=true
+                --dest-creds "${ALIYUN_REGISTRY_USER}:${ALIYUN_REGISTRY_PASSWORD}"
+                "docker://${src_ref}"
+                "docker://${dst_ref}"
+              )
 
-              printf '%s\n' "$out" | tail -n 8 | sed 's/^/      /'
-              LAST_ERROR=$(printf '%s' "$out" | tail -n 3 | tr '\n' ' ')
+              while (( attempt <= MAX_RETRY )); do
+                log "[$idx] ▶ $src_ref  [尝试 ${attempt}/${MAX_RETRY}, timeout=${tmo}]"
+                out=$(timeout -k 30s "$tmo" skopeo "${skopeo_args[@]}" 2>&1)
+                rc=$?
 
-              if is_fatal "$out"; then
-                log "⏭️  判定为永久性错误（镜像不存在/无权限），不再重试"
-                return 1
-              fi
+                if (( rc == 0 )); then
+                  log "[$idx] ✅ $src_ref"
+                  echo "STATUS=ok"
+                  echo "REASON="
+                  return 0
+                fi
 
-              (( attempt >= MAX_RETRY )) && break
-              delay=$(( attempt * 10 ))
-              log "⏳ ${delay}s 后重试..."
-              sleep "$delay"
-              attempt=$(( attempt + 1 ))
-            done
+                if (( rc == 124 )); then
+                  log "[$idx] ⚠️  超时(${tmo})，不再重试，留待下次定时"
+                  break
+                fi
 
-            log "❌ ${desc} 已重试 ${MAX_RETRY} 次仍失败，跳过该镜像"
-            return 1
+                if is_fatal "$out"; then
+                  log "[$idx] ⏭️  永久性错误，不再重试"
+                  break
+                fi
+
+                if ! is_transient "$out"; then
+                  log "[$idx] ⏭️  非临时性错误，不再重试"
+                  break
+                fi
+
+                (( attempt >= MAX_RETRY )) && break
+                delay=$(( attempt * 5 ))
+                log "[$idx] ⏳ ${delay}s 后重试..."
+                sleep "$delay"
+                attempt=$(( attempt + 1 ))
+              done
+
+              reason=$(extract_reason "$out" "$rc")
+              log "[$idx] ❌ $src_ref  原因: $reason"
+              echo "STATUS=fail"
+              echo "REASON=$reason"
+            } > "$tag_file"
           }
 
           if [[ ! -f images.txt ]]; then
@@ -172,14 +229,14 @@ jobs:
 
           mapfile -t IMAGE_LINES < <(tr -d '\r' < images.txt | grep -vE '^[[:space:]]*(#|$)')
           total=${#IMAGE_LINES[@]}
-          log "📦 待同步镜像数: $total"
+          log "📦 待同步镜像数: $total   并发: $PARALLEL   单镜像超时: $SYNC_TIMEOUT   重试: $MAX_RETRY"
 
           if (( total == 0 )); then
             echo "::warning::images.txt 中没有有效镜像"
             exit 0
           fi
 
-          # 检测重名镜像（与原逻辑一致）
+          # 检测重名镜像
           declare -A dup_map seen_map
           for line in "${IMAGE_LINES[@]}"; do
             parse_line "$line"
@@ -188,41 +245,25 @@ jobs:
             nm="${nm%%:*}"
             ns="$(ns_of "$img")_"
             if [[ -n "${seen_map[$nm]:-}" ]]; then
-              if [[ "${seen_map[$nm]}" != "$ns" ]]; then
-                dup_map[$nm]="true"
-              fi
+              [[ "${seen_map[$nm]}" != "$ns" ]] && dup_map[$nm]="true"
             else
               seen_map[$nm]="$ns"
             fi
           done
           log "🔍 检测到重名镜像: ${#dup_map[@]} 个"
 
-          idx=0
+          # 按目标 dst_ref 去重，避免并发写同一目标导致冲突
+          declare -A dst_seen
+          declare -a TASKS=()
+          declare -a TASK_LINES=()
+          declare -a TASK_DSTS=()
+          dup_skipped=0
+
           for line in "${IMAGE_LINES[@]}"; do
-            idx=$(( idx + 1 ))
-
-            if (( SECONDS > TIME_BUDGET_SEC )); then
-              log "⏰ 已运行 $(( SECONDS / 60 )) 分钟，接近本次预算，剩余镜像本次不再处理"
-              for (( j = idx; j <= total; j++ )); do
-                skip_list+=("${IMAGE_LINES[$(( j - 1 ))]}  (原因: 时间预算耗尽)")
-                n_skip=$(( n_skip + 1 ))
-              done
-              break
-            fi
-
-            hr
-            log "[$idx/$total] $line   (已运行 $(( SECONDS / 60 )) 分钟)"
-
             parse_line "$line"
-            platform="$PARSE_PLATFORM"
             src_ref="$PARSE_SRC"
-
-            if [[ -z "$src_ref" ]]; then
-              log "⚠️  无法解析镜像引用，跳过"
-              skip_list+=("$line  (原因: 无法解析)")
-              n_skip=$(( n_skip + 1 ))
-              continue
-            fi
+            platform="$PARSE_PLATFORM"
+            [[ -z "$src_ref" ]] && { TASKS+=("$line"); TASK_LINES+=("$line"); TASK_DSTS+=(""); continue; }
 
             image="${src_ref%%@*}"
             image_name_tag="${image##*/}"
@@ -230,50 +271,78 @@ jobs:
             name_space=$(ns_of "$image")
             name_space_prefix=""
             [[ -n "${dup_map[$image_name]:-}" && -n "$name_space" ]] && name_space_prefix="${name_space}_"
-
             platform_prefix=""
             [[ -n "$platform" ]] && platform_prefix="${platform//\//_}_"
-
             dst_ref="$ALIYUN_REGISTRY/$ALIYUN_NAME_SPACE/${platform_prefix}${name_space_prefix}${image_name_tag}"
-            log "🏷️  $src_ref  →  $dst_ref"
 
-            skopeo_args=(copy)
-            if [[ -n "$platform" ]]; then
-              skopeo_args+=(--override-arch "${platform#*/}" --override-os "${platform%%/*}")
-            else
-              skopeo_args+=(--multi-arch all)
+            if [[ -n "${dst_seen[$dst_ref]:-}" ]]; then
+              dup_skipped=$(( dup_skipped + 1 ))
+              continue
             fi
-            skopeo_args+=(
-              --src-tls-verify=true
-              --dest-tls-verify=true
-              --dest-creds "${ALIYUN_REGISTRY_USER}:${ALIYUN_REGISTRY_PASSWORD}"
-              "docker://${src_ref}"
-              "docker://${dst_ref}"
-            )
+            dst_seen[$dst_ref]="1"
+            TASKS+=("$line")
+            TASK_LINES+=("$line")
+            TASK_DSTS+=("$dst_ref")
+          done
+          log "🧹 按目标去重跳过重复行: $dup_skipped 个，实际并发任务: ${#TASKS[@]} 个"
 
-            if run_retry "$SYNC_TIMEOUT" "skopeo copy $src_ref" skopeo "${skopeo_args[@]}"; then
-              log "✅ 同步成功"
-              ok_list+=("$line")
-              n_ok=$(( n_ok + 1 ))
-            else
-              log "❌ 同步失败，跳过并继续下一个镜像"
-              fail_list+=("$line  [skopeo失败] ${LAST_ERROR}")
-              n_fail=$(( n_fail + 1 ))
-              echo "::warning::同步失败，已跳过: $line"
-            fi
+          # 生成待执行清单并并发执行
+          : > "$WORKDIR/queue.txt"
+          for i in "${!TASKS[@]}"; do
+            printf '%d\t%s\n' "$i" "${TASKS[$i]}" >> "$WORKDIR/queue.txt"
           done
 
-          print_summary() {
-            echo
-            echo "==================== SYNC SUMMARY ===================="
-            echo "✅ 成功: $n_ok    ❌ 失败: $n_fail    ⏭️  跳过: $n_skip    📦 总计: $total"
-            echo "======================================================"
-            (( n_ok > 0 ))  && { echo "✅ 成功镜像:"; printf '   - %s\n' "${ok_list[@]}"; }
-            (( n_fail > 0 )) && { echo "❌ 失败镜像:"; printf '   - %s\n' "${fail_list[@]}"; }
-            (( n_skip > 0 )) && { echo "⏭️  跳过镜像:"; printf '   - %s\n' "${skip_list[@]}"; }
-            echo "======================================================"
-          }
-          print_summary
+          cat "$WORKDIR/queue.txt" | xargs -d '\n' -P "$PARALLEL" -I{} bash -c '
+            IFS=$'"'"'\t'"'"' read -r idx line <<<"$1"
+            sync_one "$idx" "$line"
+          ' _ {}
+
+          # 汇总结果
+          ok_list=()
+          fail_list=()
+          skip_list=()
+          n_ok=0
+          n_fail=0
+          n_skip=0
+
+          for f in "$WORKDIR"/task_*.txt; do
+            [[ -f "$f" ]] || continue
+            status="" line="" reason=""
+            while IFS='=' read -r k v; do
+              case "$k" in
+                STATUS) status="$v" ;;
+                LINE)   line="$v" ;;
+                REASON) reason="$v" ;;
+              esac
+            done < "$f"
+            [[ -z "$line" ]] && continue
+
+            case "$status" in
+              ok)
+                n_ok=$(( n_ok + 1 ))
+                ok_list+=("$line")
+                ;;
+              fail)
+                n_fail=$(( n_fail + 1 ))
+                fail_list+=("$line  |  原因: ${reason:-未知}")
+                ;;
+              skip)
+                n_skip=$(( n_skip + 1 ))
+                skip_list+=("$line  |  原因: ${reason:-未知}")
+                ;;
+            esac
+          done
+
+          n_total_done=$(( n_ok + n_fail + n_skip ))
+          n_dup_ok=$(( total - ${#TASKS[@]} ))
+
+          echo
+          echo "==================== SYNC SUMMARY ===================="
+          echo "✅ 成功: $n_ok    ❌ 失败: $n_fail    ⏭️ 跳过: $n_skip    🔁 重复行(已复用成功): $n_dup_ok    📦 总计: $total"
+          echo "======================================================"
+          (( n_fail > 0 )) && { echo "❌ 失败镜像及原因:"; printf '   - %s\n' "${fail_list[@]}"; }
+          (( n_skip > 0 )) && { echo "⏭️ 跳过镜像及原因:"; printf '   - %s\n' "${skip_list[@]}"; }
+          echo "======================================================"
 
           {
             echo "## Docker 镜像同步结果"
@@ -283,11 +352,12 @@ jobs:
             echo "| ✅ 成功 | $n_ok |"
             echo "| ❌ 失败 | $n_fail |"
             echo "| ⏭️ 跳过 | $n_skip |"
+            echo "| 🔁 重复行(已复用成功) | $n_dup_ok |"
             echo "| 📦 总计 | $total |"
 
             if (( n_fail > 0 )); then
               echo ""
-              echo "### ❌ 失败列表（已跳过，不影响其余镜像）"
+              echo "### ❌ 失败列表（下次定时会自动重试，不影响其余镜像）"
               for x in "${fail_list[@]}"; do
                 echo "- \`$x\`"
               done
@@ -302,15 +372,15 @@ jobs:
             fi
           } >> "$SUMMARY_FILE"
 
+          rm -rf "$WORKDIR" 2>/dev/null || true
+
           if (( n_fail == 0 && n_skip == 0 )); then
             echo "🎉 全部镜像同步完成"
             exit 0
           fi
-
           if [[ "$STRICT" == "true" ]]; then
             echo "::error::存在未同步的镜像（严格模式已开启），任务标记为失败"
             exit 1
           fi
-
-          echo "::warning::有 ${n_fail} 个失败 / ${n_skip} 个跳过，已全部跳过并跑完其余镜像；任务按成功处理"
+          echo "::warning::有 ${n_fail} 个失败 / ${n_skip} 个跳过，原因已列于汇总；下次定时会自动补拉，任务按成功处理"
           exit 0
