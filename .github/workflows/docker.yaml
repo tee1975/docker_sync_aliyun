@@ -72,7 +72,6 @@ jobs:
           WORKDIR="$(mktemp -d /tmp/skopeo-sync.XXXXXX)"
 
           log()  { echo "[$(date '+%H:%M:%S')] $*"; }
-          hr()   { echo "------------------------------------------------------------"; }
 
           ns_of() {
             awk -F'/' '{
@@ -133,7 +132,7 @@ jobs:
             done
           }
 
-          # 单个镜像同步：写入结果文件，主进程统一汇总
+          # 单个镜像同步：写入独立结果文件，主进程统一汇总
           sync_one() {
             local idx="$1" line="$2"
             local tag_file="$WORKDIR/task_${idx}.txt"
@@ -255,15 +254,13 @@ jobs:
           # 按目标 dst_ref 去重，避免并发写同一目标导致冲突
           declare -A dst_seen
           declare -a TASKS=()
-          declare -a TASK_LINES=()
-          declare -a TASK_DSTS=()
           dup_skipped=0
 
           for line in "${IMAGE_LINES[@]}"; do
             parse_line "$line"
             src_ref="$PARSE_SRC"
             platform="$PARSE_PLATFORM"
-            [[ -z "$src_ref" ]] && { TASKS+=("$line"); TASK_LINES+=("$line"); TASK_DSTS+=(""); continue; }
+            [[ -z "$src_ref" ]] && { TASKS+=("$line"); continue; }
 
             image="${src_ref%%@*}"
             image_name_tag="${image##*/}"
@@ -281,21 +278,25 @@ jobs:
             fi
             dst_seen[$dst_ref]="1"
             TASKS+=("$line")
-            TASK_LINES+=("$line")
-            TASK_DSTS+=("$dst_ref")
           done
           log "🧹 按目标去重跳过重复行: $dup_skipped 个，实际并发任务: ${#TASKS[@]} 个"
 
-          # 生成待执行清单并并发执行
-          : > "$WORKDIR/queue.txt"
+          # 并发执行：后台任务直接继承当前 shell 的函数与变量
+          running=0
           for i in "${!TASKS[@]}"; do
-            printf '%d\t%s\n' "$i" "${TASKS[$i]}" >> "$WORKDIR/queue.txt"
-          done
+            if (( SECONDS > TIME_BUDGET_SEC )); then
+              log "⏰ 已运行 $(( SECONDS / 60 )) 分钟，接近预算，剩余任务本次不再处理"
+              break
+            fi
 
-          cat "$WORKDIR/queue.txt" | xargs -d '\n' -P "$PARALLEL" -I{} bash -c '
-            IFS=$'"'"'\t'"'"' read -r idx line <<<"$1"
-            sync_one "$idx" "$line"
-          ' _ {}
+            sync_one "$i" "${TASKS[$i]}" &
+            running=$(( running + 1 ))
+            if (( running >= PARALLEL )); then
+              wait -n || true
+              running=$(( running - 1 ))
+            fi
+          done
+          wait
 
           # 汇总结果
           ok_list=()
@@ -333,7 +334,6 @@ jobs:
             esac
           done
 
-          n_total_done=$(( n_ok + n_fail + n_skip ))
           n_dup_ok=$(( total - ${#TASKS[@]} ))
 
           echo
