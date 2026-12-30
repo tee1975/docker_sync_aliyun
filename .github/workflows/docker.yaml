@@ -8,9 +8,18 @@ on:
         type: boolean
         default: false
       max_retry:
-        description: '单个镜像临时性网络错误的最大重试次数'
+        description: '单个镜像临时性错误的最大重试次数（不含首次尝试）'
+        type: string
+        default: '3'
+      parallel:
+        description: '并发数（建议 1~2，过高易触发 ACR manifest 上传限流）'
         type: string
         default: '2'
+      arch_mode:
+        description: '架构策略：all=保持多架构；amd64=仅 linux/amd64（最稳，强烈推荐）'
+        type: choice
+        options: [all, amd64]
+        default: all
   push:
     branches: [ main ]
     paths:
@@ -24,11 +33,13 @@ env:
   ALIYUN_REGISTRY_USER: "${{ secrets.ALIYUN_REGISTRY_USER }}"
   ALIYUN_REGISTRY_PASSWORD: "${{ secrets.ALIYUN_REGISTRY_PASSWORD }}"
 
-  MAX_RETRY: '2'
-  SYNC_TIMEOUT: '8m'
+  SYNC_TIMEOUT: '12m'
+  INSPECT_TIMEOUT: '45s'
   TIME_BUDGET_SEC: '5400'
   STRICT_MODE: 'false'
-  PARALLEL: '4'
+  PARALLEL: '2'
+  ARCH_MODE: 'all'
+  THROTTLE_SEC: '1'
 
 concurrency:
   group: docker-sync
@@ -39,7 +50,7 @@ permissions:
 
 jobs:
   build:
-    name: Pull‑Sync‑Aliyun
+    name: Pull-Sync-Aliyun
     runs-on: ubuntu-latest
     timeout-minutes: 120
 
@@ -50,7 +61,7 @@ jobs:
       - name: Install skopeo
         run: |
           sudo apt-get update
-          sudo apt-get install -y skopeo
+          sudo apt-get install -y --no-install-recommends skopeo python3
           skopeo --version
 
       - name: Sync images to Aliyun ACR
@@ -58,18 +69,35 @@ jobs:
         shell: bash
         timeout-minutes: 115
         env:
-          MAX_RETRY: "${{ github.event.inputs.max_retry || '2' }}"
+          MAX_RETRY: "${{ github.event.inputs.max_retry || '3' }}"
           STRICT_MODE: "${{ github.event.inputs.strict || 'false' }}"
+          PARALLEL: "${{ github.event.inputs.parallel || '2' }}"
+          ARCH_MODE: "${{ github.event.inputs.arch_mode || 'all' }}"
         run: |
           set +e -uo pipefail
 
-          MAX_RETRY="${MAX_RETRY:-2}"
-          SYNC_TIMEOUT="${SYNC_TIMEOUT:-8m}"
+          MAX_RETRY="${MAX_RETRY:-3}"
+          [[ "$MAX_RETRY" =~ ^[0-9]+$ ]] || MAX_RETRY=3
+          SYNC_TIMEOUT="${SYNC_TIMEOUT:-12m}"
+          INSPECT_TIMEOUT="${INSPECT_TIMEOUT:-45s}"
           TIME_BUDGET_SEC="${TIME_BUDGET_SEC:-5400}"
           STRICT="${STRICT_MODE:-false}"
-          PARALLEL="${PARALLEL:-4}"
+          PARALLEL="${PARALLEL:-2}"
+          [[ "$PARALLEL" =~ ^[0-9]+$ ]] && (( PARALLEL > 0 )) || PARALLEL=2
+          ARCH_MODE="${ARCH_MODE:-all}"
+          THROTTLE_SEC="${THROTTLE_SEC:-1}"
           SUMMARY_FILE="${GITHUB_STEP_SUMMARY:-/dev/stdout}"
           WORKDIR="$(mktemp -d /tmp/skopeo-sync.XXXXXX)"
+          AUTHFILE="$WORKDIR/auth.json"
+          chmod 700 "$WORKDIR"
+
+          # 用 authfile 代替命令行 --dest-creds，避免密码出现在进程参数里
+          printf '{"auths":{"%s":{"auth":"%s"}}}' \
+            "$ALIYUN_REGISTRY" \
+            "$(printf '%s:%s' "$ALIYUN_REGISTRY_USER" "$ALIYUN_REGISTRY_PASSWORD" | base64 -w0)" \
+            > "$AUTHFILE"
+          chmod 600 "$AUTHFILE"
+          export REGISTRY_AUTH_FILE="$AUTHFILE"
 
           log()  { echo "[$(date '+%H:%M:%S')] $*"; }
 
@@ -81,29 +109,24 @@ jobs:
             }' <<<"$1"
           }
 
-          # 从 skopeo 输出中提取最能说明问题的错误行
-          extract_reason() {
-            local out="$1"
-            local rc="$2"
-            local reason=""
+          # 取出 skopeo 真正的 fatal/error 行（不再用 grep -viE copying 误杀）
+          last_error_line() {
+            printf '%s\n' "$1" | grep -E 'level=fatal|level=error|FATA\[|ERRO\[' | tail -n 1
+          }
 
+          # 保留完整错误尾部（最多 400 字节），确保 HTTP 状态码/底层原因不被截断
+          extract_reason() {
+            local out="$1" rc="$2" reason=""
             if (( rc == 124 )); then
               echo "执行超时(${SYNC_TIMEOUT})，将在下次定时重试"
               return
             fi
-
-            reason=$(printf '%s\n' "$out" \
-              | grep -iE 'error|denied|unauthorized|not found|manifest unknown|no such manifest|does not exist|invalid reference|timeout|timed out|connection reset|connection refused|i/o timeout|tls|handshake|too many requests|429|500|502|503|504|rate limit|insufficient_scope|EOF|unexpected' \
-              | grep -viE 'getting manifest|copying| Writing blob|Getting image source|Using blobs' \
-              | tail -n 1 \
-              | sed -E 's/^[[:space:]]*//; s/[[:space:]]+$//; s/^FATA\[[0-9:]+\][[:space:]]*//; s/^ERRO\[[0-9:]+\][[:space:]]*//' \
-              | cut -c1-240)
-
-            if [[ -z "$reason" ]]; then
-              reason=$(printf '%s\n' "$out" | tail -n 1 | cut -c1-240)
-            fi
+            reason=$(last_error_line "$out" \
+              | sed -E 's/^[[:space:]]*//; s/^FATA\[[0-9:]+\][[:space:]]*//; s/^ERRO\[[0-9:]+\][[:space:]]*//; s/^time="[^"]*"[[:space:]]*//; s/^level=(fatal|error)[[:space:]]*//; s/^msg="//; s/"$//')
+            [[ -z "$reason" ]] && reason=$(printf '%s\n' "$out" | tail -n 1)
             [[ -z "$reason" ]] && reason="未知错误(exit=${rc})"
-            echo "$reason"
+            printf '%s' "$reason" | tail -c 400
+            echo
           }
 
           is_fatal() {
@@ -111,10 +134,13 @@ jobs:
           }
 
           is_transient() {
-            grep -qiE 'timeout|timed out|connection reset|connection refused|i/o timeout|tls handshake|too many requests|429|500|502|503|504|rate limit|EOF|unexpected|temporary' <<<"$1"
+            grep -qiE 'timeout|timed out|connection reset|connection refused|connection closed|broken pipe|i/o timeout|tls handshake|too many requests|429|500|502|503|504|409|rate limit|EOF|unexpected|temporary|writing manifest|uploading manifest|context canceled|context deadline|server closed idle|request canceled|throttl' <<<"$1"
           }
 
-          # 解析一行：支持可选 --platform=xxx / --platform xxx
+          is_blob_type_error() {
+            grep -qiE 'blob type invalid|invalid blob|content-type' <<<"$1"
+          }
+
           parse_line() {
             local -a words=()
             local w="" prev=""
@@ -132,11 +158,53 @@ jobs:
             done
           }
 
+          # 提取清单中的架构 manifest digest 集合（对 manifest list 与单架构清单均适用）
+          arch_digests() {
+            python3 - "$1" <<'PY'
+          import json, sys
+          try:
+              d = json.loads(sys.argv[1])
+          except Exception:
+              sys.exit(1)
+          if isinstance(d, dict) and "manifests" in d:
+              digests = sorted({m.get("digest", "") for m in d["manifests"] if m.get("digest")})
+          else:
+              c = d.get("config", {}).get("digest", "") if isinstance(d, dict) else ""
+              digests = [c] if c else []
+          print(",".join(digests))
+          PY
+          }
+
+          inspect_arch_digests() {
+            local ref="$1" override="$2" raw
+            local args=(inspect --raw)
+            [[ -n "$override" ]] && args+=(--override-os "${override%%/*}" --override-arch "${override#*/}")
+            raw=$(timeout -k 10s "$INSPECT_TIMEOUT" skopeo "${args[@]}" "docker://$ref" 2>/dev/null) || return 1
+            arch_digests "$raw" || return 1
+          }
+
+          # 增量判断：目标已包含源在生效平台上的全部架构 manifest digest 即视为无需更新
+          # 返回 up_to_date / need_update / check_failed
+          check_needed() {
+            local src="$1" dst="$2" override="$3" s d item
+            s=$(inspect_arch_digests "$src" "$override") || { echo "check_failed"; return; }
+            d=$(inspect_arch_digests "$dst" "$override") || { echo "need_update"; return; }
+            [[ -z "$s" ]] && { echo "check_failed"; return; }
+            local missing=0
+            IFS=',' read -r -a s_arr <<< "$s"
+            for item in "${s_arr[@]}"; do
+              [[ ",$d," == *",$item,"* ]] || { missing=1; break; }
+            done
+            (( missing == 0 )) && { echo "up_to_date"; return; }
+            echo "need_update"
+          }
+
           # 单个镜像同步：写入独立结果文件，主进程统一汇总
           sync_one() {
             local idx="$1" line="$2"
             local tag_file="$WORKDIR/task_${idx}.txt"
             local attempt=1 rc=0 out="" delay=0 reason="" tmo="$SYNC_TIMEOUT"
+            local degraded=false
 
             parse_line "$line"
             local platform="$PARSE_PLATFORM"
@@ -155,6 +223,7 @@ jobs:
 
               local image="${src_ref%%@*}"
               local image_name_tag="${image##*/}"
+              [[ "$image_name_tag" != *:* ]] && image_name_tag="${image_name_tag}:latest"
               local image_name="${image_name_tag%%:*}"
               local name_space
               name_space=$(ns_of "$image")
@@ -166,22 +235,37 @@ jobs:
               local dst_ref="$ALIYUN_REGISTRY/$ALIYUN_NAME_SPACE/${platform_prefix}${name_space_prefix}${image_name_tag}"
               echo "DST=$dst_ref"
 
+              # 增量检查：只有确实需要更新时才执行 copy（避免无谓的 manifest PUT）
+              local effective_platform="$platform"
+              [[ -z "$effective_platform" && "$ARCH_MODE" == "amd64" ]] && effective_platform="linux/amd64"
+              local need
+              need=$(check_needed "$src_ref" "$dst_ref" "$effective_platform")
+              if [[ "$need" == "up_to_date" ]]; then
+                log "[$idx] ⏭️  $src_ref 与源一致，跳过推送"
+                echo "STATUS=uptodate"
+                echo "REASON="
+                return 0
+              fi
+              [[ "$need" == "check_failed" ]] && log "[$idx] ℹ️  源清单检查失败，保守进入同步流程"
+
               local skopeo_args=(copy)
               if [[ -n "$platform" ]]; then
                 skopeo_args+=(--override-arch "${platform#*/}" --override-os "${platform%%/*}")
+              elif [[ "$ARCH_MODE" == "amd64" ]]; then
+                skopeo_args+=(--override-arch amd64 --override-os linux)
               else
                 skopeo_args+=(--multi-arch all)
               fi
               skopeo_args+=(
                 --src-tls-verify=true
                 --dest-tls-verify=true
-                --dest-creds "${ALIYUN_REGISTRY_USER}:${ALIYUN_REGISTRY_PASSWORD}"
                 "docker://${src_ref}"
                 "docker://${dst_ref}"
               )
 
-              while (( attempt <= MAX_RETRY )); do
-                log "[$idx] ▶ $src_ref  [尝试 ${attempt}/${MAX_RETRY}, timeout=${tmo}]"
+              local max_attempts=$(( MAX_RETRY + 1 ))
+              while (( attempt <= max_attempts )); do
+                log "[$idx] ▶ $src_ref  [尝试 ${attempt}/${max_attempts}, timeout=${tmo}, arch=${ARCH_MODE}${degraded:+→amd64}]"
                 out=$(timeout -k 30s "$tmo" skopeo "${skopeo_args[@]}" 2>&1)
                 rc=$?
 
@@ -192,24 +276,48 @@ jobs:
                   return 0
                 fi
 
+                local err_line
+                err_line=$(last_error_line "$out")
+                [[ -z "$err_line" ]] && err_line=$(printf '%s\n' "$out" | tail -n 1)
+
                 if (( rc == 124 )); then
+                  if (( attempt < max_attempts )); then
+                    tmo="16m"
+                    delay=5
+                    log "[$idx] ⏳ 超时，放宽至 ${tmo} 再试一次..."
+                    sleep "$delay"
+                    attempt=$(( attempt + 1 ))
+                    continue
+                  fi
                   log "[$idx] ⚠️  超时(${tmo})，不再重试，留待下次定时"
                   break
                 fi
 
-                if is_fatal "$out"; then
-                  log "[$idx] ⏭️  永久性错误，不再重试"
+                if is_fatal "$err_line"; then
+                  log "[$idx] ⏭️  永久性错误，不再重试: ${err_line:0:200}"
                   break
                 fi
 
-                if ! is_transient "$out"; then
-                  log "[$idx] ⏭️  非临时性错误，不再重试"
+                if ! "$degraded" && [[ "$ARCH_MODE" == "all" && -z "$platform" ]] && is_blob_type_error "$err_line"; then
+                  degraded=true
+                  skopeo_args=(copy --override-arch amd64 --override-os linux
+                    --src-tls-verify=true --dest-tls-verify=true
+                    "docker://${src_ref}" "docker://${dst_ref}")
+                  log "[$idx] 🔄 blob 类型异常，降级为 linux/amd64 重试"
+                  sleep 5
+                  attempt=$(( attempt + 1 ))
+                  continue
+                fi
+
+                if ! is_transient "$err_line"; then
+                  log "[$idx] ⏭️  非临时性错误，不再重试: ${err_line:0:200}"
                   break
                 fi
 
-                (( attempt >= MAX_RETRY )) && break
-                delay=$(( attempt * 5 ))
-                log "[$idx] ⏳ ${delay}s 后重试..."
+                (( attempt >= max_attempts )) && break
+                delay=$(( 10 * (1 << (attempt - 1)) ))
+                (( delay > 60 )) && delay=60
+                log "[$idx] ⏳ 临时错误，${delay}s 后重试..."
                 sleep "$delay"
                 attempt=$(( attempt + 1 ))
               done
@@ -219,6 +327,9 @@ jobs:
               echo "STATUS=fail"
               echo "REASON=$reason"
             } > "$tag_file"
+
+            # 任务间轻量节流，降低 ACR 瞬时并发写入压力
+            sleep "$THROTTLE_SEC"
           }
 
           if [[ ! -f images.txt ]]; then
@@ -226,9 +337,14 @@ jobs:
             exit 1
           fi
 
-          mapfile -t IMAGE_LINES < <(tr -d '\r' < images.txt | grep -vE '^[[:space:]]*(#|$)')
+          # 读取有效行并保留 images.txt 中的真实物理行号，便于用户对照修改
+          declare -a IMAGE_LINES=() IMAGE_NOS=()
+          while IFS=$'\t' read -r no content; do
+            IMAGE_LINES+=("$content")
+            IMAGE_NOS+=("$no")
+          done < <(tr -d '\r' < images.txt | awk '!/^[[:space:]]*(#|$)/{print NR"\t"$0}')
           total=${#IMAGE_LINES[@]}
-          log "📦 待同步镜像数: $total   并发: $PARALLEL   单镜像超时: $SYNC_TIMEOUT   重试: $MAX_RETRY"
+          log "📦 待同步镜像数: $total   并发: $PARALLEL   单镜像超时: $SYNC_TIMEOUT   重试: ${MAX_RETRY}次   架构策略: $ARCH_MODE"
 
           if (( total == 0 )); then
             echo "::warning::images.txt 中没有有效镜像"
@@ -251,12 +367,14 @@ jobs:
           done
           log "🔍 检测到重名镜像: ${#dup_map[@]} 个"
 
-          # 按目标 dst_ref 去重，避免并发写同一目标导致冲突
-          declare -A dst_seen
-          declare -a TASKS=()
+          # 按目标 dst_ref 去重，避免并发写同一目标导致冲突；同时记录明细便于调整 images.txt
+          declare -A dst_seen dst_first_line dst_first_no
+          declare -a TASKS=() dup_detail_list=()
           dup_skipped=0
 
-          for line in "${IMAGE_LINES[@]}"; do
+          for i in "${!IMAGE_LINES[@]}"; do
+            line="${IMAGE_LINES[$i]}"
+            orig_no="${IMAGE_NOS[$i]}"
             parse_line "$line"
             src_ref="$PARSE_SRC"
             platform="$PARSE_PLATFORM"
@@ -264,6 +382,7 @@ jobs:
 
             image="${src_ref%%@*}"
             image_name_tag="${image##*/}"
+            [[ "$image_name_tag" != *:* ]] && image_name_tag="${image_name_tag}:latest"
             image_name="${image_name_tag%%:*}"
             name_space=$(ns_of "$image")
             name_space_prefix=""
@@ -274,12 +393,26 @@ jobs:
 
             if [[ -n "${dst_seen[$dst_ref]:-}" ]]; then
               dup_skipped=$(( dup_skipped + 1 ))
+              if [[ "$line" == "${dst_first_line[$dst_ref]}" ]]; then
+                dup_kind="完全相同的重复行"
+              else
+                dup_kind="不同写法指向同一目标"
+              fi
+              dup_detail_list+=(
+                "images.txt 第 ${orig_no} 行「${line}」  |  ${dup_kind}  |  与第 ${dst_first_no[$dst_ref]} 行「${dst_first_line[$dst_ref]}」冲突  |  目标: ${dst_ref#*/}"
+              )
               continue
             fi
             dst_seen[$dst_ref]="1"
+            dst_first_line[$dst_ref]="$line"
+            dst_first_no[$dst_ref]="$orig_no"
             TASKS+=("$line")
           done
           log "🧹 按目标去重跳过重复行: $dup_skipped 个，实际并发任务: ${#TASKS[@]} 个"
+          if (( dup_skipped > 0 )); then
+            log "🔁 重复镜像明细:"
+            printf '   - %s\n' "${dup_detail_list[@]}"
+          fi
 
           # 并发执行：后台任务直接继承当前 shell 的函数与变量
           running=0
@@ -302,9 +435,11 @@ jobs:
           ok_list=()
           fail_list=()
           skip_list=()
+          uptodate_list=()
           n_ok=0
           n_fail=0
           n_skip=0
+          n_uptodate=0
 
           for f in "$WORKDIR"/task_*.txt; do
             [[ -f "$f" ]] || continue
@@ -323,6 +458,10 @@ jobs:
                 n_ok=$(( n_ok + 1 ))
                 ok_list+=("$line")
                 ;;
+              uptodate)
+                n_uptodate=$(( n_uptodate + 1 ))
+                uptodate_list+=("$line")
+                ;;
               fail)
                 n_fail=$(( n_fail + 1 ))
                 fail_list+=("$line  |  原因: ${reason:-未知}")
@@ -334,14 +473,18 @@ jobs:
             esac
           done
 
-          n_dup_ok=$(( total - ${#TASKS[@]} ))
+          n_dup_ok=$dup_skipped
 
           echo
           echo "==================== SYNC SUMMARY ===================="
-          echo "✅ 成功: $n_ok    ❌ 失败: $n_fail    ⏭️ 跳过: $n_skip    🔁 重复行(已复用成功): $n_dup_ok    📦 总计: $total"
+          echo "✅ 新推送: $n_ok    ⏭️ 无更新跳过: $n_uptodate    ❌ 失败: $n_fail    ⛔ 跳过: $n_skip    🔁 重复行: $n_dup_ok    📦 总计: $total"
           echo "======================================================"
           (( n_fail > 0 )) && { echo "❌ 失败镜像及原因:"; printf '   - %s\n' "${fail_list[@]}"; }
-          (( n_skip > 0 )) && { echo "⏭️ 跳过镜像及原因:"; printf '   - %s\n' "${skip_list[@]}"; }
+          (( n_skip > 0 )) && { echo "⛔ 跳过镜像及原因:"; printf '   - %s\n' "${skip_list[@]}"; }
+          if (( n_dup_ok > 0 )); then
+            echo "🔁 images.txt 重复镜像列表（已自动跳过，可按需清理）:"
+            printf '   - %s\n' "${dup_detail_list[@]}"
+          fi
           echo "======================================================"
 
           {
@@ -349,10 +492,11 @@ jobs:
             echo ""
             echo "| 指标 | 数量 |"
             echo "| --- | --- |"
-            echo "| ✅ 成功 | $n_ok |"
+            echo "| ✅ 新推送 | $n_ok |"
+            echo "| ⏭️ 无更新跳过推送 | $n_uptodate |"
             echo "| ❌ 失败 | $n_fail |"
-            echo "| ⏭️ 跳过 | $n_skip |"
-            echo "| 🔁 重复行(已复用成功) | $n_dup_ok |"
+            echo "| ⛔ 跳过 | $n_skip |"
+            echo "| 🔁 重复行(已复用) | $n_dup_ok |"
             echo "| 📦 总计 | $total |"
 
             if (( n_fail > 0 )); then
@@ -365,17 +509,27 @@ jobs:
 
             if (( n_skip > 0 )); then
               echo ""
-              echo "### ⏭️ 跳过列表"
+              echo "### ⛔ 跳过列表"
               for x in "${skip_list[@]}"; do
                 echo "- \`$x\`"
               done
+            fi
+
+            if (( n_dup_ok > 0 )); then
+              echo ""
+              echo "### 🔁 images.txt 重复镜像列表（已自动跳过，可按需清理）"
+              for x in "${dup_detail_list[@]}"; do
+                echo "- $x"
+              done
+              echo ""
+              echo "> 注：跨 namespace 的同名镜像会自动加命名空间前缀区分，不计入上述重复。"
             fi
           } >> "$SUMMARY_FILE"
 
           rm -rf "$WORKDIR" 2>/dev/null || true
 
           if (( n_fail == 0 && n_skip == 0 )); then
-            echo "🎉 全部镜像同步完成"
+            echo "🎉 无需推送或全部同步完成（本次跳过推送 ${n_uptodate} 个，重复行 ${n_dup_ok} 个）"
             exit 0
           fi
           if [[ "$STRICT" == "true" ]]; then
